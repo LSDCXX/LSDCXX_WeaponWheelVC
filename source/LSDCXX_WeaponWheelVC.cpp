@@ -10,6 +10,7 @@
 #include <CFont.h>
 #include <CHud.h>
 #include <CCamera.h>
+#include <CCutsceneMgr.h>
 #include <CMenuManager.h>
 #include <CMouseControllerState.h>
 #include <CPad.h>
@@ -52,10 +53,12 @@ struct Settings {
     int showAmmo = 1;
     int showWeaponName = 1;
     int disableVanillaCycle = 1;
+    int disableVanillaWeaponSwitch = 1;
     int enableBackgroundBlur = 1;
     int removeDepletedWeapons = 1;
     int enableGamepad = 1;
     int gamepadControlsSet = 0;
+    int gamepadOpenButton = 0;
     int gamepadInvertVertical = 0;
     int gamepadDPadStep = 1;
     float gamepadDeadzone = 0.25f;
@@ -63,6 +66,8 @@ struct Settings {
     float wheelInnerRadius = 110.0f;
     float selectDeadzone = 30.0f;
     float iconScale = 1.0f;
+    int iconFilter = 1;              // 0 = nearest (crisp/sharp), 1 = linear (smooth)
+    float ringFeather = 1.6f;        // anti-aliasing width of every wheel edge, in 1080p units
 };
 
 static Settings gSettings;
@@ -87,6 +92,10 @@ static bool gPadStepUp = false;
 static bool gPadStepDown = false;
 static IGInputPad* gGInputPad = nullptr;
 static int gGamepadControlsSet = 0;   // 0 = unknown / not detected
+static bool gGamepadInitDone = false;
+static int gGamepadDetectTries = 0;
+// Frames during which the pad opener is ignored after a mouse-wheel notch.
+static int gPadOpenBlockFrames = 0;
 
 static void LoadWeaponIcons();
 static void FreeWeaponIcons();
@@ -112,11 +121,31 @@ static std::wstring gWeaponNames[MAX_WEAPON_TYPE + 1];
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// A cutscene (or any scripted control lock) must never let the wheel open: it
+// freezes time and would drag the player's weapon out of the cutscene.
+static bool IsCutsceneActive()
+{
+    // CPad::DisablePlayerControls is a field of the pad structure, so it is valid
+    // on every supported build without a hardcoded global address.
+    if (Pads[0].DisablePlayerControls != 0)
+        return true;
+
+    // CCutsceneMgr::ms_running is the canonical flag, but Plugin-SDK only
+    // reversed its address for 1.0 EN - reading it on other builds would touch
+    // an unmapped global, so it is only consulted there.
+    if (GetGameVersion() == GAME_10EN && CCutsceneMgr::ms_running)
+        return true;
+
+    return false;
+}
+
 static bool IsGameplayAllowed()
 {
     if (FrontEndMenuManager.m_bMenuActive)
         return false;
     if (CTimer::m_UserPause || CTimer::m_CodePause)
+        return false;
+    if (IsCutsceneActive())
         return false;
     return true;
 }
@@ -444,48 +473,122 @@ static void OnGInputSettingsReload()
 {
     if (gSettings.gamepadControlsSet > 0)
         return;
+    gGamepadDetectTries = 0;
     gGamepadControlsSet = QueryGInputControlsSet();
+}
+
+// GInput's export is only valid once GInputVC.asi finished its own init, and
+// GInput_Load caches its result forever (a failed call hands out a dummy pad for
+// the rest of the process). So it is deliberately NOT called from initRwEvent -
+// the first in-game frame is the earliest safe point.
+static void UpdateGamepadDetection()
+{
+    if (!gSettings.enableGamepad)
+        return;
+
+    if (!gGamepadInitDone) {
+        gGamepadInitDone = true;
+        IGInputPad* pad = nullptr;
+        if (GInput_Load(&pad) && pad && pad->GetVersion() > 0) {
+            gGInputPad = pad;
+            pad->SendEvent(GINPUT_EVENT_REGISTER_SETTINGS_RELOAD_CALLBACK,
+                reinterpret_cast<void*>(&OnGInputSettingsReload));
+        }
+    }
+
+    if (gSettings.gamepadControlsSet > 0) {
+        gGamepadControlsSet = gSettings.gamepadControlsSet;
+        return;
+    }
+
+    // Auto-detect: retry for a while, the pad settings may not be pushed yet on
+    // the very first frames.
+    if (gGamepadControlsSet != 0 || !gGInputPad || gGamepadDetectTries > 240)
+        return;
+    ++gGamepadDetectTries;
+    if ((gGamepadDetectTries & 0x1F) == 0)
+        gGamepadControlsSet = QueryGInputControlsSet();
 }
 
 static void InitGamepad()
 {
     gGInputPad = nullptr;
     gGamepadControlsSet = 0;
-    if (!gSettings.enableGamepad)
-        return;
+    gGamepadInitDone = false;
+    gGamepadDetectTries = 0;
+    // Nothing is loaded here on purpose - see UpdateGamepadDetection().
+}
 
-    IGInputPad* pad = nullptr;
-    if (GInput_Load(&pad) && pad)
-        gGInputPad = pad;
+// Optional ini override (GamepadOpenButton), 0 = pick the button from the GInput
+// control set.
+enum ePadWheelButton {
+    PADWHEEL_AUTO = 0,
+    PADWHEEL_L2,
+    PADWHEEL_L1,
+    PADWHEEL_R1,
+    PADWHEEL_R2,
+    PADWHEEL_DPAD_LEFT,
+    PADWHEEL_DPAD_RIGHT,
+    PADWHEEL_DPAD_UP,
+    PADWHEEL_DPAD_DOWN,
+    PADWHEEL_SELECT,
+    PADWHEEL_START,
+    PADWHEEL_CIRCLE,
+    PADWHEEL_CROSS,
+};
 
-    if (gSettings.gamepadControlsSet > 0)
-        gGamepadControlsSet = gSettings.gamepadControlsSet;
-    else
-        gGamepadControlsSet = QueryGInputControlsSet();
-
-    if (gGInputPad) {
-        gGInputPad->SendEvent(GINPUT_EVENT_REGISTER_SETTINGS_RELOAD_CALLBACK,
-            reinterpret_cast<void*>(&OnGInputSettingsReload));
+static bool PadButtonHeld(const CControllerState& st, int button)
+{
+    switch (button) {
+    case PADWHEEL_L2:          return st.LeftShoulder2 != 0;
+    case PADWHEEL_L1:          return st.LeftShoulder1 != 0;
+    case PADWHEEL_R1:          return st.RightShoulder1 != 0;
+    case PADWHEEL_R2:          return st.RightShoulder2 != 0;
+    case PADWHEEL_DPAD_LEFT:   return st.DPadLeft != 0;
+    case PADWHEEL_DPAD_RIGHT:  return st.DPadRight != 0;
+    case PADWHEEL_DPAD_UP:     return st.DPadUp != 0;
+    case PADWHEEL_DPAD_DOWN:   return st.DPadDown != 0;
+    case PADWHEEL_SELECT:      return st.Select != 0;
+    case PADWHEEL_START:       return st.Start != 0;
+    case PADWHEEL_CIRCLE:      return st.ButtonCircle != 0;
+    case PADWHEEL_CROSS:       return st.ButtonCross != 0;
+    default:                   return false;
     }
 }
 
-// GInput ships 5 control sets but only two are widely used:
-//   1 = PS2 Vice City style -> open the wheel with L2 alone
-//   5 = GTA IV style        -> open the wheel with D-Pad Left
-// Any other / undetected set accepts both, so the wheel always has a pad button.
+// Only trust the pad state while a pad is actually connected and in use. GInput
+// mirrors some keyboard/mouse input into the pad structure, so without this guard
+// a mouse-wheel click can look like a D-Pad press and pop the wheel open.
+static bool IsPadInUse()
+{
+    if (!gGInputPad)
+        return true; // no GInput: the game's own pad handler owns the state
+    return gGInputPad->IsPadConnected() && gGInputPad->HasPadInHands();
+}
+
+// GInput control set 1 is PS2 Vice City style, set 5 is GTA IV style. In IV
+// style D-Pad Left is the weapon action, so it doubles as the wheel button; L2
+// there is "aim" and must never open the wheel - which is what the old
+// "accept both" fallback did whenever detection failed.
 static bool IsGamepadWheelButtonDown()
 {
     if (!gSettings.enableGamepad)
         return false;
+    if (!IsPadInUse())
+        return false;
+    // GInput can mirror mouse input onto pad buttons; a wheel notch must never
+    // pop the wheel open.
+    if (gPadOpenBlockFrames > 0)
+        return false;
 
     const CControllerState& state = Pads[0].NewState;
-    const bool l2 = (state.LeftShoulder2 != 0);
-    const bool dpadLeft = (state.DPadLeft != 0);
+
+    if (gSettings.gamepadOpenButton != PADWHEEL_AUTO)
+        return PadButtonHeld(state, gSettings.gamepadOpenButton);
 
     switch (gGamepadControlsSet) {
-    case 1:  return l2;
-    case 5:  return dpadLeft;
-    default: return l2 || dpadLeft;
+    case 1:  return PadButtonHeld(state, PADWHEEL_L2);
+    default: return PadButtonHeld(state, PADWHEEL_DPAD_LEFT);
     }
 }
 
@@ -633,6 +736,20 @@ static void __cdecl UpdateMouseHook()
     }
 }
 
+// Kill vanilla weapon cycling at its source instead of guessing at keys: every
+// switch request (keyboard bind, mouse wheel, D-Pad left/right, in-game or in a
+// cutscene) funnels through these two CPad queries, and CPlayerPed's switch
+// handler has no other weapon-cycling input.
+static void DisableVanillaWeaponSwitch()
+{
+    static const unsigned char kReturnFalse[] = { 0x31, 0xC0, 0xC3 }; // xor eax,eax; ret
+
+    patch::SetRaw(ADDRESS_BY_VERSION(0x4AA560, 0x4AA580, 0x4AA430),
+        const_cast<unsigned char*>(kReturnFalse), sizeof(kReturnFalse)); // CycleWeaponLeftJustDown
+    patch::SetRaw(ADDRESS_BY_VERSION(0x4AA530, 0x4AA550, 0x4AA400),
+        const_cast<unsigned char*>(kReturnFalse), sizeof(kReturnFalse)); // CycleWeaponRightJustDown
+}
+
 static void InstallHooks()
 {
     patch::RedirectCall(ADDRESS_BY_VERSION(0x4AB6CA, 0x4AB6EA, 0x4AB59A), UpdateMouseHook);
@@ -659,6 +776,9 @@ static void InstallHooks()
         patch::RedirectCall(lr[i], LookAroundLeftRightHook);
         patch::RedirectCall(ud[i], LookAroundUpDownHook);
     }
+
+    if (gSettings.disableVanillaWeaponSwitch)
+        DisableVanillaWeaponSwitch();
 }
 
 static void SuppressCombatInput()
@@ -731,7 +851,9 @@ static RwTexture* CreateTextureFromPng(const char* path)
 
     RwTexture* tex = RwTextureCreate(raster);
     if (tex) {
-        RwTextureSetFilterMode(tex, rwFILTERNEAREST);
+        // The PNGs are 256x256 and get drawn at roughly a third of that, so a
+        // linear filter is what keeps the icons from aliasing.
+        RwTextureSetFilterMode(tex, gSettings.iconFilter ? rwFILTERLINEAR : rwFILTERNEAREST);
         RwTextureSetAddressing(tex, rwTEXTUREADDRESSCLAMP);
     }
     return tex;
@@ -805,6 +927,165 @@ static inline void Set2DVertex(RwIm2DVertex& v, float x, float y, CRGBA col)
     RwIm2DVertexSetScreenZ(&v, 0.0f);
     RwIm2DVertexSetRecipCameraZ(&v, 1.0f);
     RwIm2DVertexSetIntRGBA(&v, col.r, col.g, col.b, col.a);
+}
+
+static void DrawRwSpoke(float cx, float cy, float r0, float r1,
+    float angleDeg, float halfThick, CRGBA color);
+
+static CRGBA ScaleAlpha(CRGBA color, float factor)
+{
+    if (factor < 0.0f) factor = 0.0f;
+    if (factor > 1.0f) factor = 1.0f;
+    return CRGBA(color.r, color.g, color.b,
+        static_cast<unsigned char>(color.a * factor + 0.5f));
+}
+
+static void SetRw2DState()
+{
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void*)nullptr);
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)FALSE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
+}
+
+// A single band of a ring, drawn as an explicit triangle list. A triangle list
+// (instead of the old tristrip) is what makes it possible to vary the colour
+// radially *and* along the arc at the same time - that is what produces the
+// soft edges and the smooth fade at the ends of the highlighted sector.
+static void DrawRwRingBand(float cx, float cy, float r0, float r1,
+    float a0Deg, float a1Deg, int steps,
+    CRGBA innerColor, CRGBA outerColor, float angularFeatherDeg)
+{
+    if (steps < 1)
+        steps = 1;
+
+    std::vector<RwIm2DVertex> verts;
+    verts.reserve(static_cast<size_t>(steps) * 6);
+
+    const float span = a1Deg - a0Deg;
+    const float stepDeg = span / static_cast<float>(steps);
+    const float feather = (angularFeatherDeg < 0.0f) ? 0.0f : angularFeatherDeg;
+
+    auto taper = [&](float travelled) -> float {
+        if (feather <= 0.0f)
+            return 1.0f;
+        const float edge = (std::fmin)(travelled, span - travelled);
+        if (edge >= feather)
+            return 1.0f;
+        const float k = edge / feather;
+        return k * k * (3.0f - 2.0f * k); // smoothstep keeps the falloff banding-free
+    };
+
+    for (int i = 0; i < steps; ++i) {
+        const float t0 = taper(stepDeg * static_cast<float>(i));
+        const float t1 = taper(stepDeg * static_cast<float>(i + 1));
+
+        const float d0 = (a0Deg + stepDeg * static_cast<float>(i)) * (3.14159265f / 180.0f);
+        const float d1 = (a0Deg + stepDeg * static_cast<float>(i + 1)) * (3.14159265f / 180.0f);
+        const float c0 = std::cos(d0), s0 = std::sin(d0);
+        const float c1 = std::cos(d1), s1 = std::sin(d1);
+
+        const CRGBA in0 = ScaleAlpha(innerColor, t0);
+        const CRGBA out0 = ScaleAlpha(outerColor, t0);
+        const CRGBA in1 = ScaleAlpha(innerColor, t1);
+        const CRGBA out1 = ScaleAlpha(outerColor, t1);
+
+        RwIm2DVertex v;
+        Set2DVertex(v, cx + r0 * c0, cy + r0 * s0, in0);  verts.push_back(v);
+        Set2DVertex(v, cx + r0 * c1, cy + r0 * s1, in1);  verts.push_back(v);
+        Set2DVertex(v, cx + r1 * c0, cy + r1 * s0, out0); verts.push_back(v);
+
+        Set2DVertex(v, cx + r0 * c1, cy + r0 * s1, in1);  verts.push_back(v);
+        Set2DVertex(v, cx + r1 * c1, cy + r1 * s1, out1); verts.push_back(v);
+        Set2DVertex(v, cx + r1 * c0, cy + r1 * s0, out0); verts.push_back(v);
+    }
+
+    SetRw2DState();
+    RwIm2DRenderPrimitive(rwPRIMTYPETRILIST, verts.data(), static_cast<RwInt32>(verts.size()));
+}
+
+// Anti-aliased ring: the silhouette fades to transparent over `feather` pixels on
+// both edges, which removes the stair-stepping the hard tristrip produced.
+static void DrawRwRingSoft(float cx, float cy, float r0, float r1,
+    float a0Deg, float a1Deg, int steps, CRGBA color,
+    float feather, float angularFeatherDeg)
+{
+    if (r1 <= r0)
+        return;
+
+    if (feather <= 0.0001f) {
+        DrawRwRingBand(cx, cy, r0, r1, a0Deg, a1Deg, steps, color, color, angularFeatherDeg);
+        return;
+    }
+
+    const float f = (std::fmin)(feather, (r1 - r0) * 0.5f);
+    const CRGBA clear = ScaleAlpha(color, 0.0f);
+
+    DrawRwRingBand(cx, cy, r0 - f, r0, a0Deg, a1Deg, steps, clear, color, angularFeatherDeg);
+    DrawRwRingBand(cx, cy, r0, r1 - f, a0Deg, a1Deg, steps, color, color, angularFeatherDeg);
+    DrawRwRingBand(cx, cy, r1 - f, r1, a0Deg, a1Deg, steps, color, clear, angularFeatherDeg);
+}
+
+// Same as DrawRwRingSoft, but the body itself is a radial gradient: this is what
+// gives the base plate its depth instead of one flat fill colour.
+static void DrawRwRingSoftGrad(float cx, float cy, float r0, float r1,
+    float a0Deg, float a1Deg, int steps,
+    CRGBA innerColor, CRGBA outerColor, float feather, float angularFeatherDeg)
+{
+    if (r1 <= r0)
+        return;
+
+    const float f = (feather <= 0.0001f) ? 0.0f : (std::fmin)(feather, (r1 - r0) * 0.5f);
+
+    DrawRwRingBand(cx, cy, r0 - f, r0, a0Deg, a1Deg, steps,
+        ScaleAlpha(innerColor, 0.0f), innerColor, angularFeatherDeg);
+    DrawRwRingBand(cx, cy, r0, r1 - f, a0Deg, a1Deg, steps,
+        innerColor, outerColor, angularFeatherDeg);
+    DrawRwRingBand(cx, cy, r1 - f, r1, a0Deg, a1Deg, steps,
+        outerColor, ScaleAlpha(outerColor, 0.0f), angularFeatherDeg);
+}
+
+static void DrawRwSpokeSoft(float cx, float cy, float r0, float r1,
+    float angleDeg, float halfThick, CRGBA color)
+{
+    DrawRwSpoke(cx, cy, r0, r1, angleDeg, halfThick * 2.2f, ScaleAlpha(color, 0.30f));
+    DrawRwSpoke(cx, cy, r0, r1, angleDeg, halfThick * 1.35f, ScaleAlpha(color, 0.55f));
+    DrawRwSpoke(cx, cy, r0, r1, angleDeg, halfThick, color);
+}
+
+// Soft-edged disc built from the same primitives.
+static void DrawRwDiscSoft(float cx, float cy, float radius, int steps,
+    CRGBA innerColor, CRGBA outerColor, float feather)
+{
+    if (radius <= 0.0f)
+        return;
+
+    const float f = (std::fmin)(feather, radius * 0.5f);
+    const float body = radius - f;
+
+    if (body > 0.0f)
+        DrawRwRingBand(cx, cy, 0.0f, body, 0.0f, 360.0f, steps, innerColor, outerColor, 0.0f);
+    if (f > 0.0001f)
+        DrawRwRingBand(cx, cy, body, radius, 0.0f, 360.0f, steps, outerColor,
+            ScaleAlpha(outerColor, 0.0f), 0.0f);
+}
+
+// Vertical gradient fill (used for the dimmed backdrop).
+static void DrawRwRectGradient(float x0, float y0, float x1, float y1,
+    CRGBA top, CRGBA bottom)
+{
+    RwIm2DVertex verts[6];
+    Set2DVertex(verts[0], x0, y0, top);
+    Set2DVertex(verts[1], x1, y0, top);
+    Set2DVertex(verts[2], x0, y1, bottom);
+    Set2DVertex(verts[3], x1, y0, top);
+    Set2DVertex(verts[4], x1, y1, bottom);
+    Set2DVertex(verts[5], x0, y1, bottom);
+
+    SetRw2DState();
+    RwIm2DRenderPrimitive(rwPRIMTYPETRILIST, verts, 6);
 }
 
 static void DrawRwCircleFan(float cx, float cy, float radius, int steps, CRGBA color)
@@ -936,11 +1217,15 @@ static void DrawWheel()
     const float r0 = SCREEN_MULTIPLIER(gSettings.wheelInnerRadius);
     const float r1 = SCREEN_MULTIPLIER(gSettings.wheelRadius);
 
-    // 1. 全屏背景磨砂虚化与暗角
+    // 抗锯齿羽化宽度（1080p 单位），所有圆环/扇区边缘共用
+    const float px = SCREEN_MULTIPLIER(gSettings.ringFeather);
+
+    // 1. 背景：上下渐变的暗场（替代原来的三层平涂矩形，不再有接缝和硬边）
     if (gSettings.enableBackgroundBlur) {
-        CSprite2d::DrawRect(CRect(-2.0f, -2.0f, SCREEN_WIDTH + 2.0f, SCREEN_HEIGHT + 2.0f), CRGBA(5, 0, 15, 30));
-        CSprite2d::DrawRect(CRect(2.0f, 2.0f, SCREEN_WIDTH - 2.0f, SCREEN_HEIGHT - 2.0f), CRGBA(0, 5, 12, 30));
-        CSprite2d::DrawRect(CRect(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT), CRGBA(10, 6, 20, 45));
+        DrawRwRectGradient(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT * 0.5f,
+            CRGBA(5, 2, 14, 30), CRGBA(7, 3, 18, 80));
+        DrawRwRectGradient(0.0f, SCREEN_HEIGHT * 0.5f, SCREEN_WIDTH, SCREEN_HEIGHT,
+            CRGBA(7, 3, 18, 80), CRGBA(3, 1, 9, 30));
     }
     else {
         CSprite2d::DrawRect(CRect(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT), CRGBA(8, 4, 18, 55));
@@ -948,31 +1233,43 @@ static void DrawWheel()
     CSprite2d::SetRecipNearClip();
 
     const float sector = 360.0f / count;
-    const float spokeHalf = SCREEN_MULTIPLIER(1.2f);
+    const float spokeHalf = SCREEN_MULTIPLIER(1.1f);
 
-    // 2. 底盘半透明圆环
-    DrawRwRingSector(cx, cy, r0, r1, 0.0f, 360.0f, 64, CRGBA(14, 10, 24, 135));
+    // 2. 底盘：径向渐变 + 内外边缘羽化
+    DrawRwRingSoftGrad(cx, cy, r0, r1, 0.0f, 360.0f, 96,
+        CRGBA(17, 12, 29, 150), CRGBA(31, 22, 47, 180), px, 0.0f);
 
-    // 3. 高亮选中扇区：亮白色高光扇区与外边缘纯白描边
+    // 2b. 外缘投影：向外柔和变暗，让轮盘在明亮的游戏画面上也有清晰的轮廓
+    DrawRwRingSoftGrad(cx, cy, r1, r1 + SCREEN_MULTIPLIER(10.0f), 0.0f, 360.0f, 96,
+        CRGBA(5, 3, 10, 110), ScaleAlpha(CRGBA(5, 3, 10, 110), 0.0f), px, 0.0f);
+
+    // 3. 选中扇区：柔光填充 + 外缘渐隐高光（不再是纯白硬描边）
     {
-        float a0 = -90.0f + sector * gSelectedSlot;
-        float a1 = a0 + sector;
-        DrawRwRingSector(cx, cy, r0, r1, a0, a1, 32, CRGBA(255, 255, 255, 140));
-        DrawRwRingSector(cx, cy, r1 - SCREEN_MULTIPLIER(2.5f), r1, a0, a1, 32, CRGBA(255, 255, 255, 255));
+        const float a0 = -90.0f + sector * gSelectedSlot;
+        const float a1 = a0 + sector;
+
+        DrawRwRingSoftGrad(cx, cy, r0, r1, a0, a1, 24,
+            CRGBA(255, 190, 240, 58), CRGBA(255, 220, 250, 96), px, 2.5f);
+
+        // 靠近外缘的一圈柔光
+        DrawRwRingSoftGrad(cx, cy, r1 - SCREEN_MULTIPLIER(18.0f), r1, a0, a1, 24,
+            ScaleAlpha(CRGBA(255, 215, 245, 0), 0.0f), CRGBA(255, 232, 252, 140), px, 3.0f);
     }
 
-    // 4. 中心圆深色遮罩
-    DrawRwCircleFan(cx, cy, r0, 64, CRGBA(8, 6, 14, 180));
+    // 4. 中心圆：柔和边缘的深色遮罩
+    DrawRwDiscSoft(cx, cy, r0, 96, CRGBA(13, 9, 21, 195), CRGBA(7, 5, 12, 205), px);
 
-    // 5. 放射状分割线（淡粉紫：RGB 255, 175, 235）
+    // 5. 放射状分割线（淡粉紫：RGB 255, 175, 235），带柔化光晕
     for (int i = 0; i < count; ++i) {
-        float ang = -90.0f + sector * i;
-        DrawRwSpoke(cx, cy, r0, r1, ang, spokeHalf, CRGBA(255, 175, 235, 75));
+        const float ang = -90.0f + sector * i;
+        DrawRwSpokeSoft(cx, cy, r0, r1, ang, spokeHalf, CRGBA(255, 175, 235, 60));
     }
 
-    // 6. 内外双圈光环（图标框淡粉紫：RGB 255, 175, 235）
-    DrawRwCircleOutline(cx, cy, r0, SCREEN_MULTIPLIER(1.6f), 64, CRGBA(255, 175, 235, 220));
-    DrawRwCircleOutline(cx, cy, r1, SCREEN_MULTIPLIER(1.6f), 64, CRGBA(255, 175, 235, 230));
+    // 6. 内外双圈光环（图标框淡粉紫：RGB 255, 175, 235），羽化后不再起毛刺
+    DrawRwRingSoft(cx, cy, r0 - SCREEN_MULTIPLIER(1.5f), r0 + SCREEN_MULTIPLIER(1.5f),
+        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 150), px, 0.0f);
+    DrawRwRingSoft(cx, cy, r1 - SCREEN_MULTIPLIER(1.5f), r1 + SCREEN_MULTIPLIER(1.5f),
+        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 170), px, 0.0f);
 
     // 7. 绘制武器图标（应用 IconScale 缩放）
     for (int i = 0; i < count; ++i) {
@@ -1037,6 +1334,30 @@ static void DrawWheel()
 // ---------------------------------------------------------------------------
 static void ProcessWheel()
 {
+    UpdateGamepadDetection();
+
+    // A raw mouse-wheel notch belongs to nothing in this mod, so it is sampled
+    // here and then swallowed. The short lock also keeps the pad opener from
+    // firing if GInput mirrors the notch onto a pad button.
+    const bool wheelNotch = CPad::NewMouseControllerState.wheelUp != 0
+        || CPad::NewMouseControllerState.wheelDown != 0
+        || CPad::PCTempMouseControllerState.wheelUp != 0
+        || CPad::PCTempMouseControllerState.wheelDown != 0;
+    if (wheelNotch)
+        gPadOpenBlockFrames = 10;
+    else if (gPadOpenBlockFrames > 0)
+        --gPadOpenBlockFrames;
+
+    // Vanilla cycling is patched out at its source; the raw wheel counters are
+    // cleared too so nothing else can consume them. Front end lists still need
+    // their wheel scrolling, so this only runs during gameplay.
+    if (gSettings.disableVanillaWeaponSwitch && !FrontEndMenuManager.m_bMenuActive) {
+        CPad::NewMouseControllerState.wheelUp = 0;
+        CPad::NewMouseControllerState.wheelDown = 0;
+        CPad::PCTempMouseControllerState.wheelUp = 0;
+        CPad::PCTempMouseControllerState.wheelDown = 0;
+    }
+
     if (gSettings.disableVanillaCycle && gWheelOpen) {
         CPad::NewMouseControllerState.wheelUp = 0;
         CPad::NewMouseControllerState.wheelDown = 0;
@@ -1099,10 +1420,12 @@ struct LSDCXX_WeaponWheelVC {
             gSettings.showAmmo = ini.ReadInteger("configs", "ShowAmmo", 1);
             gSettings.showWeaponName = ini.ReadInteger("configs", "ShowWeaponName", 1);
             gSettings.disableVanillaCycle = ini.ReadInteger("configs", "DisableVanillaCycle", 1);
+            gSettings.disableVanillaWeaponSwitch = ini.ReadInteger("configs", "DisableVanillaWeaponSwitch", 1);
             gSettings.enableBackgroundBlur = ini.ReadInteger("configs", "EnableBackgroundBlur", 1);
             gSettings.removeDepletedWeapons = ini.ReadInteger("configs", "RemoveDepletedWeapons", 1);
             gSettings.enableGamepad = ini.ReadInteger("configs", "EnableGamepad", 1);
             gSettings.gamepadControlsSet = ini.ReadInteger("configs", "GamepadControlsSet", 0);
+            gSettings.gamepadOpenButton = ini.ReadInteger("configs", "GamepadOpenButton", 0);
             gSettings.gamepadInvertVertical = ini.ReadInteger("configs", "GamepadInvertVertical", 0);
             gSettings.gamepadDPadStep = ini.ReadInteger("configs", "GamepadDPadStep", 1);
             gSettings.gamepadDeadzone = ini.ReadFloat("configs", "GamepadDeadzone", 0.25f);
@@ -1110,6 +1433,8 @@ struct LSDCXX_WeaponWheelVC {
             gSettings.wheelInnerRadius = ini.ReadFloat("configs", "WheelInnerRadius", 110.0f);
             gSettings.selectDeadzone = ini.ReadFloat("configs", "SelectDeadzone", 30.0f);
             gSettings.iconScale = ini.ReadFloat("configs", "IconScale", 1.0f);
+            gSettings.iconFilter = ini.ReadInteger("configs", "IconFilter", 1);
+            gSettings.ringFeather = ini.ReadFloat("configs", "RingFeather", 1.6f);
 
             if (gSettings.slowMotionSpeed < 0.01f) gSettings.slowMotionSpeed = 0.01f;
             if (gSettings.slowMotionSpeed > 1.0f) gSettings.slowMotionSpeed = 1.0f;
@@ -1120,6 +1445,12 @@ struct LSDCXX_WeaponWheelVC {
             if (gSettings.iconScale > 3.0f) gSettings.iconScale = 3.0f;
             if (gSettings.gamepadDeadzone < 0.0f) gSettings.gamepadDeadzone = 0.0f;
             if (gSettings.gamepadDeadzone > 0.9f) gSettings.gamepadDeadzone = 0.9f;
+            if (gSettings.gamepadOpenButton < 0) gSettings.gamepadOpenButton = 0;
+            if (gSettings.gamepadOpenButton > 12) gSettings.gamepadOpenButton = 12;
+            if (gSettings.iconFilter < 0) gSettings.iconFilter = 0;
+            if (gSettings.iconFilter > 1) gSettings.iconFilter = 1;
+            if (gSettings.ringFeather < 0.0f) gSettings.ringFeather = 0.0f;
+            if (gSettings.ringFeather > 8.0f) gSettings.ringFeather = 8.0f;
 
             // 纯 INI 读取武器名字，自适应 CP_ACP / CP_UTF8，无内置备用名
             for (int i = 0; i <= MAX_WEAPON_TYPE; ++i) {
