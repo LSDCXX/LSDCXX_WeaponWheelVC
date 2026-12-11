@@ -1,11 +1,14 @@
 // LSDCXX_WeaponWheelVC — GTA Vice City weapon wheel ASI (Plugin-SDK)
 
 #include <plugin.h>
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 #include <string>
+#include <windows.h>
 
 #include <CFont.h>
 #include <CHud.h>
@@ -32,12 +35,147 @@
 
 #include "../third_party/IniReader/IniReader.h"
 
-// GInput integration — talk to the Vice City build of GInput (GInputVC.asi).
-// GINPUT_COMPILE_VC_VERSION must be defined *before* the API header is included.
-#define GINPUT_COMPILE_VC_VERSION
-#include "../third_party/GInputAPI/GInputAPI.h"
-
 using namespace plugin;
+
+// ---------------------------------------------------------------------------
+// Lightweight XInput dynamic loader (no extra .lib required)
+// ---------------------------------------------------------------------------
+namespace {
+    struct XINPUT_GAMEPAD_RAW {
+        WORD wButtons;
+        BYTE bLeftTrigger;
+        BYTE bRightTrigger;
+        SHORT sThumbLX;
+        SHORT sThumbLY;
+        SHORT sThumbRX;
+        SHORT sThumbRY;
+    };
+
+    struct XINPUT_STATE_RAW {
+        DWORD dwPacketNumber;
+        XINPUT_GAMEPAD_RAW Gamepad;
+    };
+
+    constexpr WORD XINPUT_BTN_DPAD_UP = 0x0001;
+    constexpr WORD XINPUT_BTN_DPAD_DOWN = 0x0002;
+    constexpr WORD XINPUT_BTN_DPAD_LEFT = 0x0004;
+    constexpr WORD XINPUT_BTN_DPAD_RIGHT = 0x0008;
+    constexpr WORD XINPUT_BTN_START = 0x0010;
+    constexpr WORD XINPUT_BTN_BACK = 0x0020;
+    constexpr WORD XINPUT_BTN_LEFT_SHOULDER = 0x0100;
+    constexpr WORD XINPUT_BTN_RIGHT_SHOULDER = 0x0200;
+    constexpr WORD XINPUT_BTN_A = 0x1000;
+    constexpr WORD XINPUT_BTN_B = 0x2000;
+    constexpr WORD XINPUT_BTN_X = 0x4000;
+    constexpr WORD XINPUT_BTN_Y = 0x8000;
+
+    typedef DWORD(WINAPI* PFN_XInputGetState)(DWORD dwUserIndex, XINPUT_STATE_RAW* pState);
+    static PFN_XInputGetState gFnXInputGetState = nullptr;
+    static bool gXInputTried = false;
+
+    static bool PollXInput(XINPUT_STATE_RAW& outState)
+    {
+        if (!gXInputTried) {
+            gXInputTried = true;
+            const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+            for (const char* dll : dlls) {
+                HMODULE mod = LoadLibraryA(dll);
+                if (mod) {
+                    gFnXInputGetState = reinterpret_cast<PFN_XInputGetState>(
+                        GetProcAddress(mod, "XInputGetState"));
+                    if (gFnXInputGetState)
+                        break;
+                }
+            }
+        }
+        if (!gFnXInputGetState)
+            return false;
+
+        for (DWORD idx = 0; idx < 4; ++idx) {
+            ZeroMemory(&outState, sizeof(outState));
+            if (gFnXInputGetState(idx, &outState) == ERROR_SUCCESS)
+                return true;
+        }
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configurable Gamepad Button IDs & Parser
+// ---------------------------------------------------------------------------
+enum ePadButtonId {
+    PAD_BTN_NONE = 0,
+    PAD_BTN_LB,
+    PAD_BTN_RB,
+    PAD_BTN_LT,
+    PAD_BTN_RT,
+    PAD_BTN_A,
+    PAD_BTN_B,
+    PAD_BTN_X,
+    PAD_BTN_Y,
+    PAD_BTN_BACK,
+    PAD_BTN_START,
+    PAD_BTN_DPAD_UP,
+    PAD_BTN_DPAD_DOWN,
+    PAD_BTN_DPAD_LEFT,
+    PAD_BTN_DPAD_RIGHT,
+    PAD_BTN_MAX = PAD_BTN_DPAD_RIGHT
+};
+
+static std::string TrimAndUpper(const std::string& raw)
+{
+    size_t start = 0;
+    while (start < raw.size() && std::isspace(static_cast<unsigned char>(raw[start])))
+        ++start;
+    size_t end = raw.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1])))
+        --end;
+
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i)
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(raw[i]))));
+    return out;
+}
+
+static int ParsePadButtonConfig(CIniReader& ini, const char* key, int defaultBtn)
+{
+    std::string val = TrimAndUpper(ini.ReadString("configs", key, ""));
+    if (val.empty())
+        return defaultBtn;
+
+    bool allDigits = true;
+    for (char c : val) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            allDigits = false;
+            break;
+        }
+    }
+    if (allDigits) {
+        int num = std::atoi(val.c_str());
+        if (num >= PAD_BTN_NONE && num <= PAD_BTN_MAX)
+            return num;
+        return defaultBtn;
+    }
+
+    if (val == "NONE" || val == "OFF" || val == "DISABLED") return PAD_BTN_NONE;
+    if (val == "LB" || val == "L1" || val == "LEFT_SHOULDER") return PAD_BTN_LB;
+    if (val == "RB" || val == "R1" || val == "RIGHT_SHOULDER") return PAD_BTN_RB;
+    if (val == "LT" || val == "L2" || val == "LEFT_TRIGGER") return PAD_BTN_LT;
+    if (val == "RT" || val == "R2" || val == "RIGHT_TRIGGER") return PAD_BTN_RT;
+    if (val == "A" || val == "CROSS") return PAD_BTN_A;
+    if (val == "B" || val == "CIRCLE") return PAD_BTN_B;
+    if (val == "X" || val == "SQUARE") return PAD_BTN_X;
+    if (val == "Y" || val == "TRIANGLE") return PAD_BTN_Y;
+    if (val == "BACK" || val == "SELECT" || val == "VIEW") return PAD_BTN_BACK;
+    if (val == "START" || val == "MENU") return PAD_BTN_START;
+    if (val == "DPAD_UP" || val == "UP" || val == "D_UP") return PAD_BTN_DPAD_UP;
+    if (val == "DPAD_DOWN" || val == "DOWN" || val == "D_DOWN") return PAD_BTN_DPAD_DOWN;
+    if (val == "DPAD_LEFT" || val == "LEFT" || val == "D_LEFT") return PAD_BTN_DPAD_LEFT;
+    if (val == "DPAD_RIGHT" || val == "RIGHT" || val == "D_RIGHT") return PAD_BTN_DPAD_RIGHT;
+
+    return defaultBtn;
+}
 
 // ---------------------------------------------------------------------------
 // Settings & Constants
@@ -57,17 +195,19 @@ struct Settings {
     int enableBackgroundBlur = 1;
     int removeDepletedWeapons = 1;
     int enableGamepad = 1;
-    int gamepadControlsSet = 0;
-    int gamepadOpenButton = 0;
+    int gamepadOpenButton = PAD_BTN_LB;
+    int gamepadPrevButton = PAD_BTN_DPAD_UP;
+    int gamepadNextButton = PAD_BTN_DPAD_DOWN;
     int gamepadInvertVertical = 0;
-    int gamepadDPadStep = 1;
     float gamepadDeadzone = 0.25f;
+    float gamepadStickSpeed = 0.20f;
+    int gamepadTriggerThreshold = 80;
     float wheelRadius = 280.0f;
     float wheelInnerRadius = 110.0f;
     float selectDeadzone = 30.0f;
     float iconScale = 1.0f;
-    int iconFilter = 1;              // 0 = nearest (crisp/sharp), 1 = linear (smooth)
-    float ringFeather = 1.6f;        // anti-aliasing width of every wheel edge, in 1080p units
+    int iconFilter = 1;
+    float ringFeather = 1.6f;
 };
 
 static Settings gSettings;
@@ -78,23 +218,22 @@ static float gAimX = 0.0f;
 static float gAimY = 0.0f;
 static int gSelectedSlot = 0;
 static int gOpenSlot = 0;
+static int gLockedWeaponSlot = -1;
+static eWeaponType gSlotWeaponSnapshot[10] = {};
+static bool gSnapshotInitialized = false;
+static int gSlotSwitchDebounce = 0;
 static float gSavedTimeScale = 1.0f;
 static bool gSlowMotionActive = false;
 static float gSavedMouseAccelH = 0.0f;
 static float gSavedMouseAccelV = 0.0f;
 static bool gMouseAccelLocked = false;
 
-// Gamepad (GInput / DirectInput pad) state
 static bool gPadAimActive = false;
 static float gPadAimX = 0.0f;
 static float gPadAimY = 0.0f;
-static bool gPadStepUp = false;
-static bool gPadStepDown = false;
-static IGInputPad* gGInputPad = nullptr;
-static int gGamepadControlsSet = 0;   // 0 = unknown / not detected
-static bool gGamepadInitDone = false;
-static int gGamepadDetectTries = 0;
-// Frames during which the pad opener is ignored after a mouse-wheel notch.
+static bool gPadPrevHeld = false;
+static bool gPadNextHeld = false;
+static int gPadStepCooldown = 0;
 static int gPadOpenBlockFrames = 0;
 
 static void LoadWeaponIcons();
@@ -102,6 +241,7 @@ static void FreeWeaponIcons();
 
 static constexpr int MAX_SLOTS = 10;
 static constexpr int MAX_WEAPON_TYPE = 36;
+static constexpr float PI_F = 3.14159265f;
 
 struct SlotInfo {
     int slot;
@@ -110,29 +250,19 @@ struct SlotInfo {
     bool hasWeapon;
 };
 
-// Own icon sprites loaded from PNGs
 static CSprite2d gWeaponIcons[MAX_WEAPON_TYPE + 1];
 static bool gIconsTried = false;
 static bool gIconsReady = false;
-
-// 动态武器名称数组（纯 INI 控制，无硬编码）
 static std::wstring gWeaponNames[MAX_WEAPON_TYPE + 1];
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-// A cutscene (or any scripted control lock) must never let the wheel open: it
-// freezes time and would drag the player's weapon out of the cutscene.
 static bool IsCutsceneActive()
 {
-    // CPad::DisablePlayerControls is a field of the pad structure, so it is valid
-    // on every supported build without a hardcoded global address.
     if (Pads[0].DisablePlayerControls != 0)
         return true;
 
-    // CCutsceneMgr::ms_running is the canonical flag, but Plugin-SDK only
-    // reversed its address for 1.0 EN - reading it on other builds would touch
-    // an unmapped global, so it is only consulted there.
     if (GetGameVersion() == GAME_10EN && CCutsceneMgr::ms_running)
         return true;
 
@@ -171,16 +301,14 @@ static const wchar_t* GetWeaponDisplayName(eWeaponType type)
     return gWeaponNames[type].c_str();
 }
 
-// Melee weapons legitimately carry no ammo, so they must never be treated as empty.
 static bool IsMeleeWeaponType(eWeaponType type)
 {
-    return type >= WEAPONTYPE_BRASSKNUCKLE && type <= WEAPONTYPE_CHAINSAW; // 1 .. 11
+    return type >= WEAPONTYPE_BRASSKNUCKLE && type <= WEAPONTYPE_CHAINSAW;
 }
 
-// Detonator / camera sit in slot 9 and also work without ammo.
 static bool IsSpecialToolType(eWeaponType type)
 {
-    return type == WEAPONTYPE_DETONATOR || type == WEAPONTYPE_CAMERA;     // 34, 36
+    return type == WEAPONTYPE_DETONATOR || type == WEAPONTYPE_CAMERA;
 }
 
 static bool WeaponHasAmmo(const CWeapon& weapon)
@@ -188,9 +316,6 @@ static bool WeaponHasAmmo(const CWeapon& weapon)
     return weapon.m_nAmmoTotal > 0 || weapon.m_nAmmoInClip > 0;
 }
 
-// True when the slot holds something the player can actually use right now.
-// A firearm that has run dry is *not* usable — that is what used to keep empty
-// guns selectable in the wheel and glued to the player.
 static bool IsSlotUsable(const CWeapon& weapon)
 {
     const eWeaponType type = weapon.m_eWeaponType;
@@ -199,7 +324,6 @@ static bool IsSlotUsable(const CWeapon& weapon)
         return false;
     if (static_cast<unsigned int>(type) > MAX_WEAPON_TYPE)
         return false;
-    // Projectile warheads / vehicle cannon are never real inventory entries.
     if (type == WEAPONTYPE_ROCKET || type == WEAPONTYPE_HELICANNON)
         return false;
     if (IsMeleeWeaponType(type) || IsSpecialToolType(type))
@@ -208,9 +332,34 @@ static bool IsSlotUsable(const CWeapon& weapon)
     return WeaponHasAmmo(weapon);
 }
 
-// Drop weapons the player has run out of ammo for, exactly like the vanilla game
-// does when the last round leaves the magazine. Without this the slot keeps its
-// weapon type at 0 ammo and the gun stays in the player's hands forever.
+static void SyncWeaponSnapshot(CPlayerPed* player)
+{
+    if (!player)
+        return;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+        gSlotWeaponSnapshot[i] = player->m_aWeapons[i].m_eWeaponType;
+    }
+    gSnapshotInitialized = true;
+}
+
+static void ForceEquipSlot(CPlayerPed* player, int targetSlot)
+{
+    if (!player || targetSlot < 0 || targetSlot >= MAX_SLOTS)
+        return;
+
+    gLockedWeaponSlot = targetSlot;
+    if (player->m_nCurrentWeapon != targetSlot) {
+        player->SetCurrentWeapon(targetSlot);
+        player->MakeChangesForNewWeapon(targetSlot);
+    }
+    player->m_nSelectedWepSlot = static_cast<unsigned char>(targetSlot);
+    SyncWeaponSnapshot(player);
+
+    if (targetSlot == 2 && player->m_aWeapons[2].m_eWeaponType == WEAPONTYPE_DETONATOR_GRENADE) {
+        player->m_aWeapons[2].m_eWeaponState = WEAPONSTATE_READY;
+    }
+}
+
 static void RemoveDepletedWeapons()
 {
     CPlayerPed* player = FindPlayerPed();
@@ -240,13 +389,11 @@ static void RemoveDepletedWeapons()
         weapon.m_nAmmoTotal = 0;
         weapon.m_nNextShotTime = 0;
 
-        if (slot == player->m_nCurrentWeapon)
+        if (slot == player->m_nCurrentWeapon || slot == gLockedWeaponSlot)
             currentWasRemoved = true;
     }
 
     if (currentWasRemoved) {
-        // Fall back to the strongest weapon still in the inventory (0 = fists) and
-        // refresh the ped model so the depleted gun visibly leaves the player's hand.
         int best = 0;
         for (int slot = MAX_SLOTS - 1; slot >= 1; --slot) {
             if (IsSlotUsable(player->m_aWeapons[slot])) {
@@ -254,9 +401,82 @@ static void RemoveDepletedWeapons()
                 break;
             }
         }
-        player->SetCurrentWeapon(best);
-        player->MakeChangesForNewWeapon(best);
-        player->m_nSelectedWepSlot = static_cast<unsigned char>(best);
+        ForceEquipSlot(player, best);
+    }
+}
+
+static void ClearDirectionalCycleInputs()
+{
+    if (!gSettings.disableVanillaWeaponSwitch || FrontEndMenuManager.m_bMenuActive)
+        return;
+
+    CPad::NewMouseControllerState.wheelUp = 0;
+    CPad::NewMouseControllerState.wheelDown = 0;
+    CPad::PCTempMouseControllerState.wheelUp = 0;
+    CPad::PCTempMouseControllerState.wheelDown = 0;
+
+    if (!gWheelOpen) {
+        Pads[0].NewState.DPadLeft = 0;
+        Pads[0].NewState.DPadRight = 0;
+    }
+}
+
+static void EnforceWeaponLock()
+{
+    CPlayerPed* player = FindPlayerPed();
+    if (!player || player->m_ePedState == PEDSTATE_DIE || player->m_ePedState == PEDSTATE_DEAD)
+        return;
+
+    if (!gSnapshotInitialized) {
+        SyncWeaponSnapshot(player);
+        gLockedWeaponSlot = player->m_nCurrentWeapon;
+    }
+
+    if (gWheelOpen) {
+        int holdSlot = (gOpenSlot >= 0 && gOpenSlot < MAX_SLOTS) ? gOpenSlot : player->m_nCurrentWeapon;
+        if (player->m_nSelectedWepSlot != static_cast<unsigned char>(holdSlot)) {
+            player->m_nSelectedWepSlot = static_cast<unsigned char>(holdSlot);
+        }
+        return;
+    }
+
+    if (!gSettings.disableVanillaWeaponSwitch) {
+        gLockedWeaponSlot = player->m_nCurrentWeapon;
+        SyncWeaponSnapshot(player);
+        return;
+    }
+
+    int newlyPickedSlot = -1;
+    for (int i = 1; i < MAX_SLOTS; ++i) {
+        eWeaponType curType = player->m_aWeapons[i].m_eWeaponType;
+        if (curType != gSlotWeaponSnapshot[i] && curType != WEAPONTYPE_UNARMED) {
+            newlyPickedSlot = i;
+        }
+        gSlotWeaponSnapshot[i] = curType;
+    }
+    gSlotWeaponSnapshot[0] = player->m_aWeapons[0].m_eWeaponType;
+
+    if (newlyPickedSlot != -1 && player->m_nCurrentWeapon == newlyPickedSlot) {
+        gLockedWeaponSlot = newlyPickedSlot;
+        player->m_nSelectedWepSlot = static_cast<unsigned char>(newlyPickedSlot);
+        return;
+    }
+
+    if (gLockedWeaponSlot < 0 || gLockedWeaponSlot >= MAX_SLOTS) {
+        gLockedWeaponSlot = player->m_nCurrentWeapon;
+    }
+
+    if (gLockedWeaponSlot != 0 && player->m_aWeapons[gLockedWeaponSlot].m_eWeaponType == WEAPONTYPE_UNARMED) {
+        gLockedWeaponSlot = player->m_nCurrentWeapon;
+    }
+
+    if (player->m_nSelectedWepSlot != static_cast<unsigned char>(gLockedWeaponSlot)) {
+        player->m_nSelectedWepSlot = static_cast<unsigned char>(gLockedWeaponSlot);
+    }
+
+    if (player->m_nCurrentWeapon != gLockedWeaponSlot) {
+        player->SetCurrentWeapon(gLockedWeaponSlot);
+        player->MakeChangesForNewWeapon(gLockedWeaponSlot);
     }
 }
 
@@ -269,12 +489,9 @@ static void CollectSlots(CPlayerPed* player, std::vector<SlotInfo>& out)
         eWeaponType type = weapon.m_eWeaponType;
         const bool isUnarmedSlot = (slot == 0);
 
-        // 过滤 16(投射弹头) 与 35(飞机机炮)
         if (type == WEAPONTYPE_ROCKET || type == WEAPONTYPE_HELICANNON)
             continue;
 
-        // 只有真正可用的武器（近战 / 特殊道具 / 还有弹药）才算“持有”。
-        // 弹药耗尽的枪械按空槽处理，避免它继续留在轮盘里并被强制装备。
         const bool usable = isUnarmedSlot || IsSlotUsable(weapon);
 
         if (!isUnarmedSlot && !usable && gSettings.skipEmptySlots)
@@ -301,13 +518,31 @@ static void CollectSlots(CPlayerPed* player, std::vector<SlotInfo>& out)
 
 static int SlotFromAngle(float angleDeg, int count)
 {
+    if (count <= 0)
+        return 0;
     float a = angleDeg;
     while (a < 0.0f) a += 360.0f;
     while (a >= 360.0f) a -= 360.0f;
-    int idx = static_cast<int>(a / (360.0f / count));
+    int idx = static_cast<int>(a / (360.0f / static_cast<float>(count)));
     if (idx >= count) idx = count - 1;
     if (idx < 0) idx = 0;
     return idx;
+}
+
+static void SetAimForSlotIndex(int idx, int count)
+{
+    if (count <= 0)
+        return;
+    if (idx < 0) idx = 0;
+    if (idx >= count) idx = count - 1;
+
+    const float sector = 360.0f / static_cast<float>(count);
+    const float centerAngleDeg = sector * (static_cast<float>(idx) + 0.5f);
+    const float rad = centerAngleDeg * (PI_F / 180.0f);
+    const float radius = (std::fmax)(gSettings.selectDeadzone + 20.0f, gSettings.wheelRadius * 0.65f);
+
+    gAimX = radius * std::sin(rad);
+    gAimY = -radius * std::cos(rad);
 }
 
 static void ApplySelectedWeapon()
@@ -328,21 +563,10 @@ static void ApplySelectedWeapon()
     int targetSlot = sel.slot;
     if (targetSlot < 0 || targetSlot >= MAX_SLOTS)
         return;
-    // Never force-equip a slot the player cannot actually use (e.g. a dry gun),
-    // otherwise the empty weapon would end up stuck in the player's hands.
     if (targetSlot != 0 && !IsSlotUsable(player->m_aWeapons[targetSlot]))
         return;
 
-    if (player->m_nCurrentWeapon != targetSlot) {
-        player->SetCurrentWeapon(targetSlot);
-        player->MakeChangesForNewWeapon(targetSlot);
-        player->m_nSelectedWepSlot = static_cast<unsigned char>(targetSlot);
-
-        // 修复：VC Plugin-SDK 中的成员名为 m_eWeaponState
-        if (targetSlot == 2 && player->m_aWeapons[2].m_eWeaponType == WEAPONTYPE_DETONATOR_GRENADE) {
-            player->m_aWeapons[2].m_eWeaponState = WEAPONSTATE_READY;
-        }
-    }
+    ForceEquipSlot(player, targetSlot);
 }
 
 static void StealMouseForAim()
@@ -401,11 +625,17 @@ static void OpenWheel()
         return;
 
     gWheelOpen = true;
-    gOpenSlot = player->m_nSelectedWepSlot;
-    if (gOpenSlot >= MAX_SLOTS)
-        gOpenSlot = player->m_nCurrentWeapon;
+    gOpenSlot = player->m_nCurrentWeapon;
+    gLockedWeaponSlot = gOpenSlot;
     gAimX = 0.0f;
     gAimY = 0.0f;
+    gSlotSwitchDebounce = 0;
+    gPadAimActive = false;
+    gPadAimX = 0.0f;
+    gPadAimY = 0.0f;
+    gPadPrevHeld = false;
+    gPadNextHeld = false;
+    gPadStepCooldown = 0;
 
     if (!gIconsTried)
         LoadWeaponIcons();
@@ -445,6 +675,11 @@ static void CloseWheel(bool applySelection)
         return;
 
     gWheelOpen = false;
+    gPadAimActive = false;
+    gPadPrevHeld = false;
+    gPadNextHeld = false;
+    gPadStepCooldown = 0;
+    gSlotSwitchDebounce = 0;
     UnlockCameraMouse();
 
     if (gSlowMotionActive) {
@@ -457,152 +692,87 @@ static void CloseWheel(bool applySelection)
 }
 
 // ---------------------------------------------------------------------------
-// Gamepad (GInput aware)
+// Gamepad Button Evaluation (INI Configurable)
 // ---------------------------------------------------------------------------
-static int QueryGInputControlsSet()
+static bool IsPadButtonPressed(int buttonId)
 {
-    if (!gGInputPad)
-        return 0;
-    GINPUT_PAD_SETTINGS padSettings{};
-    padSettings.cbSize = sizeof(GINPUT_PAD_SETTINGS);
-    gGInputPad->SendConstEvent(GINPUT_EVENT_FETCH_PAD_SETTINGS, &padSettings);
-    return static_cast<int>(padSettings.ControlsSet);
-}
+    if (buttonId <= PAD_BTN_NONE || buttonId > PAD_BTN_MAX)
+        return false;
 
-static void OnGInputSettingsReload()
-{
-    if (gSettings.gamepadControlsSet > 0)
-        return;
-    gGamepadDetectTries = 0;
-    gGamepadControlsSet = QueryGInputControlsSet();
-}
+    const BYTE trigThresh = static_cast<BYTE>(std::clamp(gSettings.gamepadTriggerThreshold, 1, 255));
 
-// GInput's export is only valid once GInputVC.asi finished its own init, and
-// GInput_Load caches its result forever (a failed call hands out a dummy pad for
-// the rest of the process). So it is deliberately NOT called from initRwEvent -
-// the first in-game frame is the earliest safe point.
-static void UpdateGamepadDetection()
-{
-    if (!gSettings.enableGamepad)
-        return;
-
-    if (!gGamepadInitDone) {
-        gGamepadInitDone = true;
-        IGInputPad* pad = nullptr;
-        if (GInput_Load(&pad) && pad && pad->GetVersion() > 0) {
-            gGInputPad = pad;
-            pad->SendEvent(GINPUT_EVENT_REGISTER_SETTINGS_RELOAD_CALLBACK,
-                reinterpret_cast<void*>(&OnGInputSettingsReload));
+    XINPUT_STATE_RAW xi{};
+    if (PollXInput(xi)) {
+        const WORD b = xi.Gamepad.wButtons;
+        switch (buttonId) {
+        case PAD_BTN_LB:         return (b & XINPUT_BTN_LEFT_SHOULDER) != 0;
+        case PAD_BTN_RB:         return (b & XINPUT_BTN_RIGHT_SHOULDER) != 0;
+        case PAD_BTN_LT:         return xi.Gamepad.bLeftTrigger >= trigThresh;
+        case PAD_BTN_RT:         return xi.Gamepad.bRightTrigger >= trigThresh;
+        case PAD_BTN_A:          return (b & XINPUT_BTN_A) != 0;
+        case PAD_BTN_B:          return (b & XINPUT_BTN_B) != 0;
+        case PAD_BTN_X:          return (b & XINPUT_BTN_X) != 0;
+        case PAD_BTN_Y:          return (b & XINPUT_BTN_Y) != 0;
+        case PAD_BTN_BACK:       return (b & XINPUT_BTN_BACK) != 0;
+        case PAD_BTN_START:      return (b & XINPUT_BTN_START) != 0;
+        case PAD_BTN_DPAD_UP:    return (b & XINPUT_BTN_DPAD_UP) != 0;
+        case PAD_BTN_DPAD_DOWN:  return (b & XINPUT_BTN_DPAD_DOWN) != 0;
+        case PAD_BTN_DPAD_LEFT:  return (b & XINPUT_BTN_DPAD_LEFT) != 0;
+        case PAD_BTN_DPAD_RIGHT: return (b & XINPUT_BTN_DPAD_RIGHT) != 0;
+        default:                 return false;
         }
     }
 
-    if (gSettings.gamepadControlsSet > 0) {
-        gGamepadControlsSet = gSettings.gamepadControlsSet;
-        return;
-    }
-
-    // Auto-detect: retry for a while, the pad settings may not be pushed yet on
-    // the very first frames.
-    if (gGamepadControlsSet != 0 || !gGInputPad || gGamepadDetectTries > 240)
-        return;
-    ++gGamepadDetectTries;
-    if ((gGamepadDetectTries & 0x1F) == 0)
-        gGamepadControlsSet = QueryGInputControlsSet();
-}
-
-static void InitGamepad()
-{
-    gGInputPad = nullptr;
-    gGamepadControlsSet = 0;
-    gGamepadInitDone = false;
-    gGamepadDetectTries = 0;
-    // Nothing is loaded here on purpose - see UpdateGamepadDetection().
-}
-
-// Optional ini override (GamepadOpenButton), 0 = pick the button from the GInput
-// control set.
-enum ePadWheelButton {
-    PADWHEEL_AUTO = 0,
-    PADWHEEL_L2,
-    PADWHEEL_L1,
-    PADWHEEL_R1,
-    PADWHEEL_R2,
-    PADWHEEL_DPAD_LEFT,
-    PADWHEEL_DPAD_RIGHT,
-    PADWHEEL_DPAD_UP,
-    PADWHEEL_DPAD_DOWN,
-    PADWHEEL_SELECT,
-    PADWHEEL_START,
-    PADWHEEL_CIRCLE,
-    PADWHEEL_CROSS,
-};
-
-static bool PadButtonHeld(const CControllerState& st, int button)
-{
-    switch (button) {
-    case PADWHEEL_L2:          return st.LeftShoulder2 != 0;
-    case PADWHEEL_L1:          return st.LeftShoulder1 != 0;
-    case PADWHEEL_R1:          return st.RightShoulder1 != 0;
-    case PADWHEEL_R2:          return st.RightShoulder2 != 0;
-    case PADWHEEL_DPAD_LEFT:   return st.DPadLeft != 0;
-    case PADWHEEL_DPAD_RIGHT:  return st.DPadRight != 0;
-    case PADWHEEL_DPAD_UP:     return st.DPadUp != 0;
-    case PADWHEEL_DPAD_DOWN:   return st.DPadDown != 0;
-    case PADWHEEL_SELECT:      return st.Select != 0;
-    case PADWHEEL_START:       return st.Start != 0;
-    case PADWHEEL_CIRCLE:      return st.ButtonCircle != 0;
-    case PADWHEEL_CROSS:       return st.ButtonCross != 0;
-    default:                   return false;
+    const CControllerState& st = Pads[0].NewState;
+    switch (buttonId) {
+    case PAD_BTN_LB:         return st.LeftShoulder1 != 0;
+    case PAD_BTN_RB:         return st.RightShoulder1 != 0;
+    case PAD_BTN_LT:         return st.LeftShoulder2 != 0;
+    case PAD_BTN_RT:         return st.RightShoulder2 != 0;
+    case PAD_BTN_A:          return st.ButtonCross != 0;
+    case PAD_BTN_B:          return st.ButtonCircle != 0;
+    case PAD_BTN_X:          return st.ButtonSquare != 0;
+    case PAD_BTN_Y:          return st.ButtonTriangle != 0;
+    case PAD_BTN_BACK:       return st.Select != 0;
+    case PAD_BTN_START:      return st.Start != 0;
+    case PAD_BTN_DPAD_UP:    return st.DPadUp != 0;
+    case PAD_BTN_DPAD_DOWN:  return st.DPadDown != 0;
+    case PAD_BTN_DPAD_LEFT:  return st.DPadLeft != 0;
+    case PAD_BTN_DPAD_RIGHT: return st.DPadRight != 0;
+    default:                 return false;
     }
 }
 
-// Only trust the pad state while a pad is actually connected and in use. GInput
-// mirrors some keyboard/mouse input into the pad structure, so without this guard
-// a mouse-wheel click can look like a D-Pad press and pop the wheel open.
-static bool IsPadInUse()
-{
-    if (!gGInputPad)
-        return true; // no GInput: the game's own pad handler owns the state
-    return gGInputPad->IsPadConnected() && gGInputPad->HasPadInHands();
-}
-
-// GInput control set 1 is PS2 Vice City style, set 5 is GTA IV style. In IV
-// style D-Pad Left is the weapon action, so it doubles as the wheel button; L2
-// there is "aim" and must never open the wheel - which is what the old
-// "accept both" fallback did whenever detection failed.
 static bool IsGamepadWheelButtonDown()
 {
     if (!gSettings.enableGamepad)
         return false;
-    if (!IsPadInUse())
-        return false;
-    // GInput can mirror mouse input onto pad buttons; a wheel notch must never
-    // pop the wheel open.
     if (gPadOpenBlockFrames > 0)
         return false;
 
-    const CControllerState& state = Pads[0].NewState;
-
-    if (gSettings.gamepadOpenButton != PADWHEEL_AUTO)
-        return PadButtonHeld(state, gSettings.gamepadOpenButton);
-
-    switch (gGamepadControlsSet) {
-    case 1:  return PadButtonHeld(state, PADWHEEL_L2);
-    default: return PadButtonHeld(state, PADWHEEL_DPAD_LEFT);
-    }
+    return IsPadButtonPressed(gSettings.gamepadOpenButton);
 }
 
-// Right analog stick -> absolute aim vector, in the same internal convention the
-// mouse pipeline uses (gAimY is negative when aiming up).
 static void ReadGamepadStick()
 {
     gPadAimActive = false;
     if (!gSettings.enableGamepad || !gWheelOpen)
         return;
 
-    const CControllerState& state = Pads[0].NewState;
-    float nx = static_cast<float>(state.RightStickX) / 128.0f;
-    float ny = static_cast<float>(state.RightStickY) / 128.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+
+    XINPUT_STATE_RAW xi{};
+    if (PollXInput(xi)) {
+        nx = static_cast<float>(xi.Gamepad.sThumbRX) / 32768.0f;
+        ny = static_cast<float>(xi.Gamepad.sThumbRY) / 32768.0f;
+    }
+    else {
+        const CControllerState& state = Pads[0].NewState;
+        nx = static_cast<float>(state.RightStickX) / 128.0f;
+        ny = static_cast<float>(state.RightStickY) / 128.0f;
+    }
+
     if (gSettings.gamepadInvertVertical)
         ny = -ny;
 
@@ -613,47 +783,60 @@ static void ReadGamepadStick()
 
     const float clamped = (magnitude > 1.0f) ? 1.0f : magnitude;
     const float t = (clamped - deadzone) / (1.0f - deadzone);
-    const float length = gSettings.wheelRadius * 1.15f * ((t < 0.0f) ? 0.0f : t);
+    const float targetLen = gSettings.wheelRadius * 1.15f * ((t < 0.0f) ? 0.0f : t);
 
-    gPadAimX = (nx / magnitude) * length;
-    gPadAimY = -(ny / magnitude) * length; // stick up (+) -> aim up (-)
+    const float targetX = (nx / magnitude) * targetLen;
+    const float targetY = -(ny / magnitude) * targetLen;
+
+    float alpha = gSettings.gamepadStickSpeed;
+    if (alpha < 0.03f) alpha = 0.03f;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    gPadAimX = gAimX + (targetX - gAimX) * alpha;
+    gPadAimY = gAimY + (targetY - gAimY) * alpha;
+
+    const float maxStep = (std::fmax)(5.0f, gSettings.wheelRadius * 0.24f * alpha);
+    float dx = gPadAimX - gAimX;
+    float dy = gPadAimY - gAimY;
+    float stepDist = std::sqrt(dx * dx + dy * dy);
+    if (stepDist > maxStep && stepDist > 0.0001f) {
+        gPadAimX = gAimX + (dx / stepDist) * maxStep;
+        gPadAimY = gAimY + (dy / stepDist) * maxStep;
+    }
+
     gPadAimActive = true;
 }
 
-// Rotate the aim vector by whole sectors so D-Pad Up/Down can step slot by slot.
-static void RotateAimBySector(int steps, int count)
-{
-    if (count <= 0)
-        return;
-
-    const float sector = 360.0f / static_cast<float>(count);
-    float length = std::sqrt(gAimX * gAimX + gAimY * gAimY);
-    float angleDeg;
-
-    if (length < gSettings.selectDeadzone) {
-        length = gSettings.wheelRadius * 0.8f;
-        angleDeg = sector * static_cast<float>(gSelectedSlot);
-    }
-    else {
-        angleDeg = std::atan2(gAimX, -gAimY) * (180.0f / 3.14159265f);
-    }
-
-    angleDeg += sector * static_cast<float>(steps);
-    const float rad = angleDeg * (3.14159265f / 180.0f);
-    gAimX = length * std::sin(rad);
-    gAimY = -length * std::cos(rad);
-}
-
 // ---------------------------------------------------------------------------
-// Input
+// Input & Selection
 // ---------------------------------------------------------------------------
 static bool IsPrimaryKeyDown()
 {
+    if (FrontEndMenuManager.m_bMenuActive)
+        return false;
+
     if (gSettings.primaryKey > 0 && (GetAsyncKeyState(gSettings.primaryKey) & 0x8000))
         return true;
     if (gSettings.secondaryKey > 0 && (GetAsyncKeyState(gSettings.secondaryKey) & 0x8000))
         return true;
     return IsGamepadWheelButtonDown();
+}
+
+static void SetSelectedSlotWithDebounce(int candidateSlot)
+{
+    if (candidateSlot == gSelectedSlot) {
+        if (gSlotSwitchDebounce > 0)
+            --gSlotSwitchDebounce;
+        return;
+    }
+
+    if (gSlotSwitchDebounce > 0) {
+        --gSlotSwitchDebounce;
+        return;
+    }
+
+    gSelectedSlot = candidateSlot;
+    gSlotSwitchDebounce = 3;
 }
 
 static void UpdateSelection()
@@ -668,46 +851,62 @@ static void UpdateSelection()
     if (count <= 0)
         return;
 
-    // Right stick takes over the aim vector whenever it is deflected.
+    if (gSelectedSlot >= count)
+        gSelectedSlot = count - 1;
+    if (gSelectedSlot < 0)
+        gSelectedSlot = 0;
+
+    if (gPadStepCooldown > 0)
+        --gPadStepCooldown;
+
     ReadGamepadStick();
     if (gPadAimActive) {
         gAimX = gPadAimX;
         gAimY = gPadAimY;
     }
 
-    // D-Pad Up/Down steps one sector at a time (fallback + fine control).
-    if (gSettings.enableGamepad && gSettings.gamepadDPadStep) {
-        const CControllerState& state = Pads[0].NewState;
-        const bool up = (state.DPadUp != 0);
-        const bool down = (state.DPadDown != 0);
-        if (up && !gPadStepUp) {
-            RotateAimBySector(-1, count);
+    if (gSettings.enableGamepad) {
+        const bool prevDown = IsPadButtonPressed(gSettings.gamepadPrevButton);
+        const bool nextDown = IsPadButtonPressed(gSettings.gamepadNextButton);
+
+        if (prevDown && (!gPadPrevHeld || gPadStepCooldown == 0)) {
+            int nextIdx = (gSelectedSlot - 1 + count) % count;
+            gSelectedSlot = nextIdx;
+            gSlotSwitchDebounce = 3;
+            SetAimForSlotIndex(nextIdx, count);
+            gPadStepCooldown = 8;
+            gPadPrevHeld = prevDown;
+            gPadNextHeld = nextDown;
+            return;
         }
-        else if (down && !gPadStepDown) {
-            RotateAimBySector(1, count);
+        else if (nextDown && (!gPadNextHeld || gPadStepCooldown == 0)) {
+            int nextIdx = (gSelectedSlot + 1) % count;
+            gSelectedSlot = nextIdx;
+            gSlotSwitchDebounce = 3;
+            SetAimForSlotIndex(nextIdx, count);
+            gPadStepCooldown = 8;
+            gPadPrevHeld = prevDown;
+            gPadNextHeld = nextDown;
+            return;
         }
-        gPadStepUp = up;
-        gPadStepDown = down;
+        gPadPrevHeld = prevDown;
+        gPadNextHeld = nextDown;
     }
     else {
-        gPadStepUp = false;
-        gPadStepDown = false;
+        gPadPrevHeld = false;
+        gPadNextHeld = false;
     }
 
     float len = std::sqrt(gAimX * gAimX + gAimY * gAimY);
     if (len < gSettings.selectDeadzone) {
-        for (size_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].slot == gOpenSlot) {
-                gSelectedSlot = static_cast<int>(i);
-                return;
-            }
-        }
-        gSelectedSlot = 0;
+        if (gSlotSwitchDebounce > 0)
+            --gSlotSwitchDebounce;
         return;
     }
 
-    float angleDeg = std::atan2(gAimX, -gAimY) * (180.0f / 3.14159265f);
-    gSelectedSlot = SlotFromAngle(angleDeg, count);
+    float angleDeg = std::atan2(gAimX, -gAimY) * (180.0f / PI_F);
+    int candidate = SlotFromAngle(angleDeg, count);
+    SetSelectedSlotWithDebounce(candidate);
 }
 
 // ---------------------------------------------------------------------------
@@ -736,20 +935,6 @@ static void __cdecl UpdateMouseHook()
     }
 }
 
-// Kill vanilla weapon cycling at its source instead of guessing at keys: every
-// switch request (keyboard bind, mouse wheel, D-Pad left/right, in-game or in a
-// cutscene) funnels through these two CPad queries, and CPlayerPed's switch
-// handler has no other weapon-cycling input.
-static void DisableVanillaWeaponSwitch()
-{
-    static const unsigned char kReturnFalse[] = { 0x31, 0xC0, 0xC3 }; // xor eax,eax; ret
-
-    patch::SetRaw(ADDRESS_BY_VERSION(0x4AA560, 0x4AA580, 0x4AA430),
-        const_cast<unsigned char*>(kReturnFalse), sizeof(kReturnFalse)); // CycleWeaponLeftJustDown
-    patch::SetRaw(ADDRESS_BY_VERSION(0x4AA530, 0x4AA550, 0x4AA400),
-        const_cast<unsigned char*>(kReturnFalse), sizeof(kReturnFalse)); // CycleWeaponRightJustDown
-}
-
 static void InstallHooks()
 {
     patch::RedirectCall(ADDRESS_BY_VERSION(0x4AB6CA, 0x4AB6EA, 0x4AB59A), UpdateMouseHook);
@@ -776,9 +961,6 @@ static void InstallHooks()
         patch::RedirectCall(lr[i], LookAroundLeftRightHook);
         patch::RedirectCall(ud[i], LookAroundUpDownHook);
     }
-
-    if (gSettings.disableVanillaWeaponSwitch)
-        DisableVanillaWeaponSwitch();
 }
 
 static void SuppressCombatInput()
@@ -799,7 +981,6 @@ static void SuppressCombatInput()
     st.DPadDown = 0;
     st.DPadLeft = 0;
     st.DPadRight = 0;
-    // Freeze the right stick so the camera does not drift while selecting.
     st.RightStickX = 0;
     st.RightStickY = 0;
 
@@ -851,8 +1032,6 @@ static RwTexture* CreateTextureFromPng(const char* path)
 
     RwTexture* tex = RwTextureCreate(raster);
     if (tex) {
-        // The PNGs are 256x256 and get drawn at roughly a third of that, so a
-        // linear filter is what keeps the icons from aliasing.
         RwTextureSetFilterMode(tex, gSettings.iconFilter ? rwFILTERLINEAR : rwFILTERNEAREST);
         RwTextureSetAddressing(tex, rwTEXTUREADDRESSCLAMP);
     }
@@ -879,7 +1058,7 @@ static void LoadWeaponIcons()
 
     int found = 0;
     for (int i = 0; i <= MAX_WEAPON_TYPE; ++i) {
-        char path[MAX_PATH] = {}; // 加上显式初始化以消除警告
+        char path[MAX_PATH] = {};
         sprintf_s(path, "%s\\weapvww\\w%02d.png", asiDir, i);
 
         RwTexture* tex = CreateTextureFromPng(path);
@@ -950,10 +1129,6 @@ static void SetRw2DState()
     RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
 }
 
-// A single band of a ring, drawn as an explicit triangle list. A triangle list
-// (instead of the old tristrip) is what makes it possible to vary the colour
-// radially *and* along the arc at the same time - that is what produces the
-// soft edges and the smooth fade at the ends of the highlighted sector.
 static void DrawRwRingBand(float cx, float cy, float r0, float r1,
     float a0Deg, float a1Deg, int steps,
     CRGBA innerColor, CRGBA outerColor, float angularFeatherDeg)
@@ -975,15 +1150,15 @@ static void DrawRwRingBand(float cx, float cy, float r0, float r1,
         if (edge >= feather)
             return 1.0f;
         const float k = edge / feather;
-        return k * k * (3.0f - 2.0f * k); // smoothstep keeps the falloff banding-free
-    };
+        return k * k * (3.0f - 2.0f * k);
+        };
 
     for (int i = 0; i < steps; ++i) {
         const float t0 = taper(stepDeg * static_cast<float>(i));
         const float t1 = taper(stepDeg * static_cast<float>(i + 1));
 
-        const float d0 = (a0Deg + stepDeg * static_cast<float>(i)) * (3.14159265f / 180.0f);
-        const float d1 = (a0Deg + stepDeg * static_cast<float>(i + 1)) * (3.14159265f / 180.0f);
+        const float d0 = (a0Deg + stepDeg * static_cast<float>(i)) * (PI_F / 180.0f);
+        const float d1 = (a0Deg + stepDeg * static_cast<float>(i + 1)) * (PI_F / 180.0f);
         const float c0 = std::cos(d0), s0 = std::sin(d0);
         const float c1 = std::cos(d1), s1 = std::sin(d1);
 
@@ -1006,8 +1181,6 @@ static void DrawRwRingBand(float cx, float cy, float r0, float r1,
     RwIm2DRenderPrimitive(rwPRIMTYPETRILIST, verts.data(), static_cast<RwInt32>(verts.size()));
 }
 
-// Anti-aliased ring: the silhouette fades to transparent over `feather` pixels on
-// both edges, which removes the stair-stepping the hard tristrip produced.
 static void DrawRwRingSoft(float cx, float cy, float r0, float r1,
     float a0Deg, float a1Deg, int steps, CRGBA color,
     float feather, float angularFeatherDeg)
@@ -1028,8 +1201,6 @@ static void DrawRwRingSoft(float cx, float cy, float r0, float r1,
     DrawRwRingBand(cx, cy, r1 - f, r1, a0Deg, a1Deg, steps, color, clear, angularFeatherDeg);
 }
 
-// Same as DrawRwRingSoft, but the body itself is a radial gradient: this is what
-// gives the base plate its depth instead of one flat fill colour.
 static void DrawRwRingSoftGrad(float cx, float cy, float r0, float r1,
     float a0Deg, float a1Deg, int steps,
     CRGBA innerColor, CRGBA outerColor, float feather, float angularFeatherDeg)
@@ -1055,7 +1226,6 @@ static void DrawRwSpokeSoft(float cx, float cy, float r0, float r1,
     DrawRwSpoke(cx, cy, r0, r1, angleDeg, halfThick, color);
 }
 
-// Soft-edged disc built from the same primitives.
 static void DrawRwDiscSoft(float cx, float cy, float radius, int steps,
     CRGBA innerColor, CRGBA outerColor, float feather)
 {
@@ -1072,7 +1242,6 @@ static void DrawRwDiscSoft(float cx, float cy, float radius, int steps,
             ScaleAlpha(outerColor, 0.0f), 0.0f);
 }
 
-// Vertical gradient fill (used for the dimmed backdrop).
 static void DrawRwRectGradient(float x0, float y0, float x1, float y1,
     CRGBA top, CRGBA bottom)
 {
@@ -1088,67 +1257,10 @@ static void DrawRwRectGradient(float x0, float y0, float x1, float y1,
     RwIm2DRenderPrimitive(rwPRIMTYPETRILIST, verts, 6);
 }
 
-static void DrawRwCircleFan(float cx, float cy, float radius, int steps, CRGBA color)
-{
-    if (steps < 3 || steps > 120) return;
-    std::vector<RwIm2DVertex> verts(steps + 2);
-
-    Set2DVertex(verts[0], cx, cy, color);
-    float stepRad = (2.0f * 3.14159265f) / float(steps);
-
-    for (int i = 0; i <= steps; ++i) {
-        float a = float(i) * stepRad;
-        Set2DVertex(verts[i + 1], cx + radius * std::cos(a), cy + radius * std::sin(a), color);
-    }
-
-    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void*)nullptr);
-    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
-    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
-    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
-
-    RwIm2DRenderPrimitive(rwPRIMTYPETRIFAN, verts.data(), static_cast<RwInt32>(verts.size()));
-}
-
-static void DrawRwRingSector(float cx, float cy, float r0, float r1,
-    float a0Deg, float a1Deg, int steps, CRGBA color)
-{
-    if (steps < 2) steps = 2;
-    int vertCount = (steps + 1) * 2;
-    std::vector<RwIm2DVertex> verts(vertCount);
-
-    float stepDeg = (a1Deg - a0Deg) / float(steps);
-
-    for (int i = 0; i <= steps; ++i) {
-        float deg = a0Deg + float(i) * stepDeg;
-        float rad = deg * (3.14159265f / 180.0f);
-        float c = std::cos(rad);
-        float s = std::sin(rad);
-
-        Set2DVertex(verts[i * 2 + 0], cx + r1 * c, cy + r1 * s, color);
-        Set2DVertex(verts[i * 2 + 1], cx + r0 * c, cy + r0 * s, color);
-    }
-
-    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void*)nullptr);
-    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
-    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
-    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
-
-    RwIm2DRenderPrimitive(rwPRIMTYPETRISTRIP, verts.data(), vertCount);
-}
-
-static void DrawRwCircleOutline(float cx, float cy, float radius, float halfThick, int steps, CRGBA color)
-{
-    DrawRwRingSector(cx, cy, radius - halfThick, radius + halfThick, 0.0f, 360.0f, steps, color);
-}
-
 static void DrawRwSpoke(float cx, float cy, float r0, float r1,
     float angleDeg, float halfThick, CRGBA color)
 {
-    const float a = angleDeg * (3.14159265f / 180.0f);
+    const float a = angleDeg * (PI_F / 180.0f);
     const float dx = std::cos(a);
     const float dy = std::sin(a);
     const float nx = -dy * halfThick;
@@ -1160,13 +1272,7 @@ static void DrawRwSpoke(float cx, float cy, float r0, float r1,
     Set2DVertex(verts[2], cx + r0 * dx + nx, cy + r0 * dy + ny, color);
     Set2DVertex(verts[3], cx + r1 * dx + nx, cy + r1 * dy + ny, color);
 
-    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void*)nullptr);
-    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)FALSE);
-    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)TRUE);
-    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void*)rwBLENDSRCALPHA);
-    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void*)rwBLENDINVSRCALPHA);
-
+    SetRw2DState();
     RwIm2DRenderPrimitive(rwPRIMTYPETRISTRIP, verts, 4);
 }
 
@@ -1211,75 +1317,68 @@ static void DrawWheel()
         return;
     if (gSelectedSlot >= count)
         gSelectedSlot = count - 1;
+    if (gSelectedSlot < 0)
+        gSelectedSlot = 0;
 
     const float cx = SCREEN_COORD_CENTER_X;
     const float cy = SCREEN_COORD_CENTER_Y;
     const float r0 = SCREEN_MULTIPLIER(gSettings.wheelInnerRadius);
     const float r1 = SCREEN_MULTIPLIER(gSettings.wheelRadius);
-
-    // 抗锯齿羽化宽度（1080p 单位），所有圆环/扇区边缘共用
     const float px = SCREEN_MULTIPLIER(gSettings.ringFeather);
 
-    // 1. 背景：上下渐变的暗场（替代原来的三层平涂矩形，不再有接缝和硬边）
     if (gSettings.enableBackgroundBlur) {
         DrawRwRectGradient(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT * 0.5f,
-            CRGBA(5, 2, 14, 30), CRGBA(7, 3, 18, 80));
+            CRGBA(8, 3, 20, 92), CRGBA(14, 6, 32, 138));
         DrawRwRectGradient(0.0f, SCREEN_HEIGHT * 0.5f, SCREEN_WIDTH, SCREEN_HEIGHT,
-            CRGBA(7, 3, 18, 80), CRGBA(3, 1, 9, 30));
+            CRGBA(14, 6, 32, 138), CRGBA(5, 2, 14, 96));
+        DrawRwDiscSoft(cx, cy, r1 * 1.65f, 96,
+            CRGBA(18, 9, 36, 110), CRGBA(8, 4, 18, 0), r1 * 0.70f);
     }
     else {
-        CSprite2d::DrawRect(CRect(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT), CRGBA(8, 4, 18, 55));
+        CSprite2d::DrawRect(CRect(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT), CRGBA(8, 4, 18, 82));
     }
     CSprite2d::SetRecipNearClip();
 
-    const float sector = 360.0f / count;
+    const float sector = 360.0f / static_cast<float>(count);
     const float spokeHalf = SCREEN_MULTIPLIER(1.1f);
 
-    // 2. 底盘：径向渐变 + 内外边缘羽化
     DrawRwRingSoftGrad(cx, cy, r0, r1, 0.0f, 360.0f, 96,
-        CRGBA(17, 12, 29, 150), CRGBA(31, 22, 47, 180), px, 0.0f);
+        CRGBA(18, 12, 32, 178), CRGBA(36, 24, 56, 208), px, 0.0f);
 
-    // 2b. 外缘投影：向外柔和变暗，让轮盘在明亮的游戏画面上也有清晰的轮廓
-    DrawRwRingSoftGrad(cx, cy, r1, r1 + SCREEN_MULTIPLIER(10.0f), 0.0f, 360.0f, 96,
-        CRGBA(5, 3, 10, 110), ScaleAlpha(CRGBA(5, 3, 10, 110), 0.0f), px, 0.0f);
+    DrawRwRingSoftGrad(cx, cy, r1, r1 + SCREEN_MULTIPLIER(14.0f), 0.0f, 360.0f, 96,
+        CRGBA(6, 3, 12, 145), ScaleAlpha(CRGBA(6, 3, 12, 145), 0.0f), px, 0.0f);
 
-    // 3. 选中扇区：柔光填充 + 外缘渐隐高光（不再是纯白硬描边）
     {
-        const float a0 = -90.0f + sector * gSelectedSlot;
+        const float a0 = -90.0f + sector * static_cast<float>(gSelectedSlot);
         const float a1 = a0 + sector;
 
         DrawRwRingSoftGrad(cx, cy, r0, r1, a0, a1, 24,
-            CRGBA(255, 190, 240, 58), CRGBA(255, 220, 250, 96), px, 2.5f);
+            CRGBA(255, 190, 240, 68), CRGBA(255, 220, 250, 112), px, 2.5f);
 
-        // 靠近外缘的一圈柔光
         DrawRwRingSoftGrad(cx, cy, r1 - SCREEN_MULTIPLIER(18.0f), r1, a0, a1, 24,
-            ScaleAlpha(CRGBA(255, 215, 245, 0), 0.0f), CRGBA(255, 232, 252, 140), px, 3.0f);
+            ScaleAlpha(CRGBA(255, 215, 245, 0), 0.0f), CRGBA(255, 232, 252, 156), px, 3.0f);
     }
 
-    // 4. 中心圆：柔和边缘的深色遮罩
-    DrawRwDiscSoft(cx, cy, r0, 96, CRGBA(13, 9, 21, 195), CRGBA(7, 5, 12, 205), px);
+    DrawRwDiscSoft(cx, cy, r0, 96, CRGBA(14, 9, 24, 218), CRGBA(7, 4, 13, 228), px);
 
-    // 5. 放射状分割线（淡粉紫：RGB 255, 175, 235），带柔化光晕
     for (int i = 0; i < count; ++i) {
-        const float ang = -90.0f + sector * i;
-        DrawRwSpokeSoft(cx, cy, r0, r1, ang, spokeHalf, CRGBA(255, 175, 235, 60));
+        const float ang = -90.0f + sector * static_cast<float>(i);
+        DrawRwSpokeSoft(cx, cy, r0, r1, ang, spokeHalf, CRGBA(255, 175, 235, 68));
     }
 
-    // 6. 内外双圈光环（图标框淡粉紫：RGB 255, 175, 235），羽化后不再起毛刺
     DrawRwRingSoft(cx, cy, r0 - SCREEN_MULTIPLIER(1.5f), r0 + SCREEN_MULTIPLIER(1.5f),
-        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 150), px, 0.0f);
+        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 162), px, 0.0f);
     DrawRwRingSoft(cx, cy, r1 - SCREEN_MULTIPLIER(1.5f), r1 + SCREEN_MULTIPLIER(1.5f),
-        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 170), px, 0.0f);
+        0.0f, 360.0f, 96, CRGBA(255, 175, 235, 182), px, 0.0f);
 
-    // 7. 绘制武器图标（应用 IconScale 缩放）
     for (int i = 0; i < count; ++i) {
-        float a0 = -90.0f + sector * i;
+        float a0 = -90.0f + sector * static_cast<float>(i);
         float a1 = a0 + sector;
         const bool selected = (i == gSelectedSlot);
         const SlotInfo& info = slots[i];
 
         const float midDeg = (a0 + a1) * 0.5f;
-        const float midRad = midDeg * (3.14159265f / 180.0f);
+        const float midRad = midDeg * (PI_F / 180.0f);
         const float midR = (r0 + r1) * 0.5f;
         const float ix = cx + midR * std::cos(midRad);
         const float iy = cy + midR * std::sin(midRad);
@@ -1293,14 +1392,12 @@ static void DrawWheel()
         DrawWeaponIcon(info.type, ix, iy, iconSize, CRGBA(255, 255, 255, 255));
     }
 
-    // 8. 中心文字
     if (!slots.empty()) {
         const SlotInfo& sel = slots[gSelectedSlot];
         const wchar_t* name = GetWeaponDisplayName(sel.type);
         bool hasAmmo = gSettings.showAmmo && sel.hasWeapon && sel.type != WEAPONTYPE_UNARMED && sel.ammo > 0;
 
         BeginText();
-        // 武器名字：纯白
         if (gSettings.showWeaponName && name && name[0] != L'\0') {
             CFont::SetFontStyle(FONT_STANDARD);
             CFont::SetCentreOn();
@@ -1313,7 +1410,6 @@ static void DrawWheel()
             CFont::PrintString(cx, nameY, const_cast<wchar_t*>(name));
         }
 
-        // 弹药数字：霓虹粉色（Neon Pink）
         if (hasAmmo) {
             wchar_t ammoBuf[16];
             swprintf(ammoBuf, 16, L"%u", sel.ammo);
@@ -1334,11 +1430,8 @@ static void DrawWheel()
 // ---------------------------------------------------------------------------
 static void ProcessWheel()
 {
-    UpdateGamepadDetection();
+    ClearDirectionalCycleInputs();
 
-    // A raw mouse-wheel notch belongs to nothing in this mod, so it is sampled
-    // here and then swallowed. The short lock also keeps the pad opener from
-    // firing if GInput mirrors the notch onto a pad button.
     const bool wheelNotch = CPad::NewMouseControllerState.wheelUp != 0
         || CPad::NewMouseControllerState.wheelDown != 0
         || CPad::PCTempMouseControllerState.wheelUp != 0
@@ -1348,33 +1441,18 @@ static void ProcessWheel()
     else if (gPadOpenBlockFrames > 0)
         --gPadOpenBlockFrames;
 
-    // Vanilla cycling is patched out at its source; the raw wheel counters are
-    // cleared too so nothing else can consume them. Front end lists still need
-    // their wheel scrolling, so this only runs during gameplay.
-    if (gSettings.disableVanillaWeaponSwitch && !FrontEndMenuManager.m_bMenuActive) {
-        CPad::NewMouseControllerState.wheelUp = 0;
-        CPad::NewMouseControllerState.wheelDown = 0;
-        CPad::PCTempMouseControllerState.wheelUp = 0;
-        CPad::PCTempMouseControllerState.wheelDown = 0;
-    }
-
-    if (gSettings.disableVanillaCycle && gWheelOpen) {
-        CPad::NewMouseControllerState.wheelUp = 0;
-        CPad::NewMouseControllerState.wheelDown = 0;
-    }
-
     if (!IsGameplayAllowed()) {
         if (gWheelOpen)
             CloseWheel(false);
         gWheelHeld = false;
-        gPadStepUp = false;
-        gPadStepDown = false;
+        gPadPrevHeld = false;
+        gPadNextHeld = false;
         gPadAimActive = false;
+        gPadStepCooldown = 0;
+        gSlotSwitchDebounce = 0;
         return;
     }
 
-    // Keep the inventory honest: a weapon the player has emptied must leave the
-    // player, otherwise it stays equipped with 0 ammo forever.
     if (gSettings.removeDepletedWeapons && !gWheelOpen)
         RemoveDepletedWeapons();
 
@@ -1400,6 +1478,9 @@ static void ProcessWheel()
             SuppressCombatInput();
     }
 
+    ClearDirectionalCycleInputs();
+    EnforceWeaponLock();
+
     gWheelHeld = held;
 }
 
@@ -1424,11 +1505,13 @@ struct LSDCXX_WeaponWheelVC {
             gSettings.enableBackgroundBlur = ini.ReadInteger("configs", "EnableBackgroundBlur", 1);
             gSettings.removeDepletedWeapons = ini.ReadInteger("configs", "RemoveDepletedWeapons", 1);
             gSettings.enableGamepad = ini.ReadInteger("configs", "EnableGamepad", 1);
-            gSettings.gamepadControlsSet = ini.ReadInteger("configs", "GamepadControlsSet", 0);
-            gSettings.gamepadOpenButton = ini.ReadInteger("configs", "GamepadOpenButton", 0);
+            gSettings.gamepadOpenButton = ParsePadButtonConfig(ini, "GamepadOpenButton", PAD_BTN_LB);
+            gSettings.gamepadPrevButton = ParsePadButtonConfig(ini, "GamepadPrevButton", PAD_BTN_DPAD_UP);
+            gSettings.gamepadNextButton = ParsePadButtonConfig(ini, "GamepadNextButton", PAD_BTN_DPAD_DOWN);
             gSettings.gamepadInvertVertical = ini.ReadInteger("configs", "GamepadInvertVertical", 0);
-            gSettings.gamepadDPadStep = ini.ReadInteger("configs", "GamepadDPadStep", 1);
             gSettings.gamepadDeadzone = ini.ReadFloat("configs", "GamepadDeadzone", 0.25f);
+            gSettings.gamepadStickSpeed = ini.ReadFloat("configs", "GamepadStickSpeed", 0.20f);
+            gSettings.gamepadTriggerThreshold = ini.ReadInteger("configs", "GamepadTriggerThreshold", 80);
             gSettings.wheelRadius = ini.ReadFloat("configs", "WheelRadius", 280.0f);
             gSettings.wheelInnerRadius = ini.ReadFloat("configs", "WheelInnerRadius", 110.0f);
             gSettings.selectDeadzone = ini.ReadFloat("configs", "SelectDeadzone", 30.0f);
@@ -1445,14 +1528,14 @@ struct LSDCXX_WeaponWheelVC {
             if (gSettings.iconScale > 3.0f) gSettings.iconScale = 3.0f;
             if (gSettings.gamepadDeadzone < 0.0f) gSettings.gamepadDeadzone = 0.0f;
             if (gSettings.gamepadDeadzone > 0.9f) gSettings.gamepadDeadzone = 0.9f;
-            if (gSettings.gamepadOpenButton < 0) gSettings.gamepadOpenButton = 0;
-            if (gSettings.gamepadOpenButton > 12) gSettings.gamepadOpenButton = 12;
+            if (gSettings.gamepadStickSpeed < 0.03f) gSettings.gamepadStickSpeed = 0.03f;
+            if (gSettings.gamepadStickSpeed > 1.0f) gSettings.gamepadStickSpeed = 1.0f;
+            gSettings.gamepadTriggerThreshold = std::clamp(gSettings.gamepadTriggerThreshold, 1, 255);
             if (gSettings.iconFilter < 0) gSettings.iconFilter = 0;
             if (gSettings.iconFilter > 1) gSettings.iconFilter = 1;
             if (gSettings.ringFeather < 0.0f) gSettings.ringFeather = 0.0f;
             if (gSettings.ringFeather > 8.0f) gSettings.ringFeather = 8.0f;
 
-            // 纯 INI 读取武器名字，自适应 CP_ACP / CP_UTF8，无内置备用名
             for (int i = 0; i <= MAX_WEAPON_TYPE; ++i) {
                 char key[16];
                 sprintf_s(key, "Weapon%02d", i);
@@ -1482,7 +1565,6 @@ struct LSDCXX_WeaponWheelVC {
             }
 
             InstallHooks();
-            InitGamepad();
             };
 
         Events::gameProcessEvent += [] {
